@@ -370,7 +370,7 @@ bool DropboxClient::downloadFile(const std::string& dropbox_path, const std::str
         return false;
     }
 
-    static char io_buf[256 * 1024];
+    static char io_buf[2 * 1024 * 1024];
     setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
 
     CURL* curl = curl_easy_init();
@@ -401,7 +401,8 @@ bool DropboxClient::downloadFile(const std::string& dropbox_path, const std::str
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFile);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 128 * 1024L);
+    curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 512 * 1024L);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;

@@ -392,7 +392,20 @@ int main(int argc, char* argv[]) {
     (void)argv;
 
     gfx_init();
-    socketInitializeDefault();
+    static const SocketInitConfig sock_cfg = {
+        .tcp_tx_buf_size     = 0x80000,   // 512 KB
+        .tcp_rx_buf_size     = 0x100000,  // 1 MB
+        .tcp_tx_buf_max_size = 0x100000,  // 1 MB
+        .tcp_rx_buf_max_size = 0x400000,  // 4 MB (alta velocidade Wi-Fi 5 GHz)
+        .udp_tx_buf_size     = 0x2400,
+        .udp_rx_buf_size     = 0xA500,
+        .sb_efficiency       = 8,
+        .num_bsd_sessions    = 3,
+        .bsd_service_type    = BsdServiceType_User,
+    };
+    socketInitialize(&sock_cfg);
+    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+    appletSetMediaPlaybackState(true);
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
