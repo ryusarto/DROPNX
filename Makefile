@@ -18,7 +18,7 @@ INCLUDES	:=	include
 
 APP_TITLE	:=	DropNX
 APP_AUTHOR	:=	Ryusarto
-APP_VERSION	:=	1.3.0
+APP_VERSION	:=	1.4.0
 
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 

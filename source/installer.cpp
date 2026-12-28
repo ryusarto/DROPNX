@@ -1,6 +1,8 @@
 #include "installer.hpp"
 #include "miniz.h"
 
+#include <switch.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -8,6 +10,8 @@
 #include <dirent.h>
 #include <set>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -59,10 +63,36 @@ bool isMacJunk(const std::string& entry) {
     return base.rfind("._", 0) == 0 || base == ".DS_Store";
 }
 
+void removePathRecursive(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        for (int i = 0; i < 64; ++i) {
+            char p[560];
+            snprintf(p, sizeof(p), "%s/%02d", path.c_str(), i);
+            if (unlink(p) != 0) break;
+        }
+        rmdir(path.c_str());
+    } else {
+        remove(path.c_str());
+    }
+}
+
+void setSwitchConcatAttrIfSplit(const std::string& dst_path) {
+    struct stat st {};
+    if (stat(dst_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        FsFileSystem* sdmc = fsdevGetDeviceFileSystem("sdmc");
+        if (sdmc && dst_path.rfind("sdmc:/", 0) == 0) {
+            std::string rel = dst_path.substr(5); // starts with '/'
+            fsFsSetConcatenationFileAttribute(sdmc, rel.c_str());
+        }
+    }
+}
+
 bool moveOrCopyFile(const std::string& src_path, const std::string& dst_path) {
-    // Tenta rename instantaneo no mesmo volume FAT32 primeiro!
-    remove(dst_path.c_str());
+    // Tenta rename instantaneo no mesmo volume FAT32 primeiro (funciona p/ arquivo e pasta split!)
+    removePathRecursive(dst_path);
     if (rename(src_path.c_str(), dst_path.c_str()) == 0) {
+        setSwitchConcatAttrIfSplit(dst_path);
         return true;
     }
     FILE* in = fopen(src_path.c_str(), "rb");
@@ -85,6 +115,66 @@ bool moveOrCopyFile(const std::string& src_path, const std::string& dst_path) {
     fclose(out);
     remove(src_path.c_str());
     return true;
+}
+
+// Virtual multi-part reader for miniz (>4 GB ZIP64 split into 00, 01, 02... on FAT32!)
+struct SplitZipState {
+    std::string dir;
+    std::vector<uint64_t> part_sizes;
+    std::vector<uint64_t> part_offsets;
+    uint64_t total_size = 0;
+    int open_idx = -1;
+    FILE* fp = nullptr;
+
+    bool init(const std::string& d) {
+        dir = d;
+        uint64_t off = 0;
+        for (int i = 0; i < 64; ++i) {
+            char p[560];
+            snprintf(p, sizeof(p), "%s/%02d", d.c_str(), i);
+            struct stat st {};
+            if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) break;
+            part_offsets.push_back(off);
+            part_sizes.push_back(static_cast<uint64_t>(st.st_size));
+            off += static_cast<uint64_t>(st.st_size);
+        }
+        total_size = off;
+        return !part_sizes.empty();
+    }
+
+    ~SplitZipState() {
+        if (fp) fclose(fp);
+    }
+};
+
+size_t splitZipRead(void* pOpaque, mz_uint64 file_ofs, void* pBuf, size_t n) {
+    auto* s = static_cast<SplitZipState*>(pOpaque);
+    if (!s || file_ofs >= s->total_size || n == 0) return 0;
+
+    auto* dst = static_cast<uint8_t*>(pBuf);
+    size_t total_read = 0;
+    uint64_t pos = file_ofs;
+    while (total_read < n && pos < s->total_size) {
+        int idx = 0;
+        while (idx + 1 < static_cast<int>(s->part_sizes.size()) && pos >= s->part_offsets[idx + 1]) idx++;
+        if (s->open_idx != idx) {
+            if (s->fp) fclose(s->fp);
+            char p[560];
+            snprintf(p, sizeof(p), "%s/%02d", s->dir.c_str(), idx);
+            s->fp = fopen(p, "rb");
+            if (!s->fp) break;
+            s->open_idx = idx;
+        }
+        uint64_t rel = pos - s->part_offsets[idx];
+        fseeko(s->fp, static_cast<off_t>(rel), SEEK_SET);
+        uint64_t avail = s->part_sizes[idx] - rel;
+        size_t want = (n - total_read < avail) ? (n - total_read) : static_cast<size_t>(avail);
+        size_t got = fread(dst + total_read, 1, want, s->fp);
+        if (got == 0) break;
+        total_read += got;
+        pos += got;
+    }
+    return total_read;
 }
 
 std::string resolveRomTargetDir(const std::string& filename, uint64_t size_bytes) {
@@ -123,7 +213,20 @@ bool installZipSmart(const std::string& zip_path,
                      InstallReport& report_out,
                      std::string& error_out) {
     mz_zip_archive zip_archive {};
-    if (!mz_zip_reader_init_file(&zip_archive, zip_path.c_str(), 0)) {
+    SplitZipState split_state;
+    struct stat zst {};
+    bool is_split_zip = (stat(zip_path.c_str(), &zst) == 0 && S_ISDIR(zst.st_mode));
+    bool opened = false;
+    if (is_split_zip) {
+        if (split_state.init(zip_path)) {
+            zip_archive.m_pIO_opaque = &split_state;
+            zip_archive.m_pRead = splitZipRead;
+            opened = (mz_zip_reader_init(&zip_archive, split_state.total_size, 0) != MZ_FALSE);
+        }
+    } else {
+        opened = (mz_zip_reader_init_file(&zip_archive, zip_path.c_str(), 0) != MZ_FALSE);
+    }
+    if (!opened) {
         error_out = "Nao foi possivel abrir o ZIP (corrompido ou nao suportado).";
         return false;
     }
@@ -200,7 +303,7 @@ bool installZipSmart(const std::string& zip_path,
     }
 
     mz_zip_reader_end(&zip_archive);
-    remove(zip_path.c_str());
+    removePathRecursive(zip_path);
     return true;
 }
 

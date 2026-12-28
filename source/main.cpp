@@ -544,11 +544,7 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            if (target.size > FAT32_MAX_BYTES) {
-                status = "Arquivo > 4 GB (limite do SD FAT32).";
-                drawUI(current_path, entries, selected, protect_configs, status);
-                continue;
-            }
+            // Arquivos > 4 GB agora sao divididos automaticamente em partes de 2 GB no FAT32!
 
             drawDropboxModal("Baixando do Dropbox...", target.name,
                              "Destino: " + previewInstallTarget(target.name, target.size), 0.0, DB_BLUE(), "");
