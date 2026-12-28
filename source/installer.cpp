@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <vector>
 
-#include <minizip/unzip.h>
+#include "miniz.h"
 
 namespace {
 
@@ -118,41 +118,39 @@ bool installZipSmart(const std::string& zip_path,
                      ExtractCallback on_progress,
                      InstallReport& report_out,
                      std::string& error_out) {
-    unzFile uf = unzOpen64(zip_path.c_str());
-    if (!uf) {
+    mz_zip_archive zip_archive {};
+    if (!mz_zip_reader_init_file(&zip_archive, zip_path.c_str(), 0)) {
         error_out = "Nao foi possivel abrir o arquivo ZIP (arquivo corrompido ou formato nao suportado).";
         return false;
     }
 
-    // Passo 1: Inspecionar todas as entradas do ZIP para detectar onde instalar
+    const mz_uint num_entries = mz_zip_reader_get_num_files(&zip_archive);
+
+    // Passo 1: Inspecionar entradas do ZIP para detectar onde instalar
     bool has_sd_root_folder = false;
     bool has_nested_nro = false;
     std::set<std::string> top_levels;
     int total_files = 0;
 
-    if (unzGoToFirstFile(uf) == UNZ_OK) {
-        do {
-            char name_buf[512] = {0};
-            unz_file_info64 finfo {};
-            if (unzGetCurrentFileInfo64(uf, &finfo, name_buf, sizeof(name_buf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
-                break;
-            }
-            std::string entry(name_buf);
-            if (entry.empty() || isMacJunk(entry)) continue;
+    for (mz_uint i = 0; i < num_entries; ++i) {
+        mz_zip_archive_file_stat fstat {};
+        if (!mz_zip_reader_file_stat(&zip_archive, i, &fstat)) continue;
 
-            if (entry.back() != '/') total_files++;
+        std::string entry(fstat.m_filename);
+        if (entry.empty() || isMacJunk(entry)) continue;
 
-            std::string seg = toLower(firstSegment(entry));
-            top_levels.insert(seg);
+        if (!fstat.m_is_directory && entry.back() != '/') total_files++;
 
-            if (seg == "switch" || seg == "atmosphere" || seg == "config" ||
-                seg == "saltysd" || seg == "bootloader" || seg == "roms") {
-                has_sd_root_folder = true;
-            }
-            if (endsWith(toLower(entry), ".nro") && entry.find('/') != std::string::npos) {
-                has_nested_nro = true;
-            }
-        } while (unzGoToNextFile(uf) == UNZ_OK);
+        std::string seg = toLower(firstSegment(entry));
+        top_levels.insert(seg);
+
+        if (seg == "switch" || seg == "atmosphere" || seg == "config" ||
+            seg == "saltysd" || seg == "bootloader" || seg == "roms") {
+            has_sd_root_folder = true;
+        }
+        if (endsWith(toLower(entry), ".nro") && entry.find('/') != std::string::npos) {
+            has_nested_nro = true;
+        }
     }
 
     if (has_sd_root_folder) {
@@ -168,80 +166,46 @@ bool installZipSmart(const std::string& zip_path,
 
     ensureDirectories(report_out.target_base);
 
-    // Passo 2: Extrair em streaming (64 KB por chunk)
-    static char read_buf[64 * 1024];
+    // Passo 2: Extrair arquivo por arquivo direto pro SD (streaming sem estourar RAM)
     int current_idx = 0;
+    for (mz_uint i = 0; i < num_entries; ++i) {
+        mz_zip_archive_file_stat fstat {};
+        if (!mz_zip_reader_file_stat(&zip_archive, i, &fstat)) continue;
 
-    if (unzGoToFirstFile(uf) == UNZ_OK) {
-        do {
-            char name_buf[512] = {0};
-            unz_file_info64 finfo {};
-            if (unzGetCurrentFileInfo64(uf, &finfo, name_buf, sizeof(name_buf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
-                break;
-            }
-            std::string entry(name_buf);
-            if (entry.empty() || isMacJunk(entry)) continue;
-            // Protecao contra path traversal
-            if (entry.find("..") != std::string::npos) continue;
+        std::string entry(fstat.m_filename);
+        if (entry.empty() || isMacJunk(entry)) continue;
+        if (entry.find("..") != std::string::npos) continue;
 
-            std::string full_out = report_out.target_base + entry;
-            if (entry.back() == '/') {
-                ensureDirectories(full_out);
-                continue;
-            }
+        std::string full_out = report_out.target_base + entry;
+        if (fstat.m_is_directory || entry.back() == '/') {
+            ensureDirectories(full_out);
+            continue;
+        }
 
-            current_idx++;
-            if (on_progress && (current_idx % 5 == 0 || current_idx == total_files || current_idx == 1)) {
-                on_progress(current_idx, total_files, entry);
-            }
+        current_idx++;
+        if (on_progress && (current_idx % 5 == 0 || current_idx == total_files || current_idx == 1)) {
+            on_progress(current_idx, total_files, entry);
+        }
 
-            if (protect_configs && fileExists(full_out) && isProtectedConfigFile(full_out)) {
-                report_out.files_skipped++;
-                continue;
-            }
+        if (protect_configs && fileExists(full_out) && isProtectedConfigFile(full_out)) {
+            report_out.files_skipped++;
+            continue;
+        }
 
-            auto slash = full_out.find_last_of('/');
-            if (slash != std::string::npos) {
-                ensureDirectories(full_out.substr(0, slash));
-            }
+        auto slash = full_out.find_last_of('/');
+        if (slash != std::string::npos) {
+            ensureDirectories(full_out.substr(0, slash));
+        }
 
-            if (unzOpenCurrentFile(uf) != UNZ_OK) {
-                unzClose(uf);
-                error_out = "Erro ao abrir entrada interna do ZIP: " + entry;
-                return false;
-            }
-
-            FILE* out_fp = fopen(full_out.c_str(), "wb");
-            if (!out_fp) {
-                unzCloseCurrentFile(uf);
-                unzClose(uf);
-                error_out = "Erro ao gravar arquivo no SD: " + full_out;
-                return false;
-            }
-
-            int bytes_read = 0;
-            while ((bytes_read = unzReadCurrentFile(uf, read_buf, sizeof(read_buf))) > 0) {
-                if (fwrite(read_buf, 1, static_cast<size_t>(bytes_read), out_fp) != static_cast<size_t>(bytes_read)) {
-                    fclose(out_fp);
-                    unzCloseCurrentFile(uf);
-                    unzClose(uf);
-                    error_out = "Erro de escrita no SD (espaco insuficiente?): " + full_out;
-                    return false;
-                }
-            }
-
-            fclose(out_fp);
-            unzCloseCurrentFile(uf);
-            if (bytes_read < 0) {
-                unzClose(uf);
-                error_out = "Erro de descompressao em: " + entry;
-                return false;
-            }
-            report_out.files_extracted++;
-        } while (unzGoToNextFile(uf) == UNZ_OK);
+        if (!mz_zip_reader_extract_to_file(&zip_archive, i, full_out.c_str(), 0)) {
+            mz_zip_reader_end(&zip_archive);
+            error_out = "Erro ao extrair arquivo para o SD: " + entry;
+            return false;
+        }
+        report_out.files_extracted++;
     }
 
-    unzClose(uf);
+    mz_zip_reader_end(&zip_archive);
     return true;
 }
 
