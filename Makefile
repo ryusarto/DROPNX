@@ -32,7 +32,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljansson -lz -lnx
+LIBS	:= -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lbz2 -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljansson -lz -lnx -lm
 
 LIBDIRS	:= $(PORTLIBS) $(LIBNX)
 

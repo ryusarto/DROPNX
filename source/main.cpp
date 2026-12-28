@@ -3,14 +3,18 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <sys/statvfs.h>
 #include <vector>
 
 #include <curl/curl.h>
 #include <switch.h>
 
 #include "dropbox.hpp"
+#include "gfx.h"
 #include "installer.hpp"
 #include "qrcodegen.h"
+#include "save_backup.hpp"
+#include "video_player.hpp"
 
 namespace {
 
@@ -18,6 +22,21 @@ const char* CONFIG_PATH = "sdmc:/config/dropnx/config.json";
 const char* TMP_DIR = "sdmc:/switch/dropnx/tmp";
 const char* TMP_FILE = "sdmc:/switch/dropnx/tmp/download.tmp";
 constexpr uint64_t FAT32_MAX_BYTES = 4294967295ULL; // 4 GiB - 1
+constexpr int VISIBLE_ROWS = 9;
+
+// Authentic Dropbox Desktop/Web Light Palette
+inline uint32_t DB_SIDEBAR()   { return gfx_rgb(247, 245, 242); } // #F7F5F2 Dropbox warm stone sidebar
+inline uint32_t DB_BG()        { return gfx_rgb(255, 255, 255); } // #FFFFFF clean white canvas
+inline uint32_t DB_BLUE()      { return gfx_rgb(0, 97, 255);    } // #0061FF Dropbox brand blue
+inline uint32_t DB_SEL_BG()    { return gfx_rgb(237, 244, 255); } // #EDF4FF subtle blue row highlight
+inline uint32_t DB_HOVER_SB()  { return gfx_rgb(235, 231, 225); } // #EBE7E1 active sidebar item
+inline uint32_t DB_TEXT()      { return gfx_rgb(30, 25, 25);    } // #1E1919 Dropbox obsidian ink
+inline uint32_t DB_MUTED()     { return gfx_rgb(115, 108, 100); } // #736C64 warm muted grey
+inline uint32_t DB_BORDER()    { return gfx_rgb(231, 229, 228); } // #E7E5E4 hairline divider
+inline uint32_t DB_GREEN()     { return gfx_rgb(15, 123, 63);   } // #0F7B3F status ok
+inline uint32_t DB_RED()       { return gfx_rgb(197, 34, 31);   } // #C5221F error red
+inline uint32_t DB_AMBER()     { return gfx_rgb(180, 105, 14);  } // #B4690E archive accent
+inline uint32_t DB_OVERLAY()   { return gfx_rgba(30, 25, 25, 155); }
 
 std::string fmtSize(uint64_t bytes) {
     const char* units[] = {"B", "KB", "MB", "GB"};
@@ -32,13 +51,10 @@ std::string fmtSize(uint64_t bytes) {
     return oss.str();
 }
 
-std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-    return s;
-}
-
-bool endsWith(const std::string& s, const std::string& suf) {
-    return suf.size() <= s.size() && std::equal(suf.rbegin(), suf.rend(), s.rbegin());
+uint64_t getSdFreeBytes() {
+    struct statvfs st;
+    if (statvfs("sdmc:/", &st) != 0) return 0;
+    return static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize);
 }
 
 std::string parentPath(const std::string& path) {
@@ -60,7 +76,6 @@ bool showKeyboard(const char* header, const char* guide, std::string& out_text) 
     swkbdClose(&kbd);
     if (R_SUCCEEDED(rc) && buf[0] != '\0') {
         out_text = buf;
-        // Trim espacos
         while (!out_text.empty() && (out_text.front() == ' ' || out_text.front() == '\n')) out_text.erase(out_text.begin());
         while (!out_text.empty() && (out_text.back() == ' ' || out_text.back() == '\n')) out_text.pop_back();
         return !out_text.empty();
@@ -68,92 +83,274 @@ bool showKeyboard(const char* header, const char* guide, std::string& out_text) 
     return false;
 }
 
-void drawQrCode(const std::string& text) {
+void drawQrCodeGfx(const std::string& text, int cx, int cy, int max_px) {
     uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
     uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
-    bool ok = qrcodegen_encodeText(text.c_str(), temp, qr, qrcodegen_Ecc_LOW,
-                                   qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
-                                   qrcodegen_Mask_AUTO, true);
-    if (!ok) {
-        printf(" [Erro ao gerar QR Code]\n");
+    if (!qrcodegen_encodeText(text.c_str(), temp, qr, qrcodegen_Ecc_LOW,
+                              qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
+                              qrcodegen_Mask_AUTO, true)) {
+        gfx_text_centered(cx, cy, 18.0f, DB_RED(), "Erro ao gerar QR Code");
         return;
     }
 
     int size = qrcodegen_getSize(qr);
-    int border = 2;
-    int total = size + border * 2;
+    int border = 3;
+    int total_mod = size + border * 2;
+    int cell = max_px / total_mod;
+    if (cell < 3) cell = 3;
+    int draw_w = total_mod * cell;
+    int ox = cx - draw_w / 2;
+    int oy = cy - draw_w / 2;
 
-    // Usa blocos de meia altura UTF-8 (2 linhas de modulos por linha de texto)
-    // Fundo branco (47) + texto preto (30) para contraste perfeito na camera
-    for (int y = -border; y < size + border; y += 2) {
-        printf("  \x1b[30;47m");
-        for (int x = -border; x < size + border; ++x) {
-            bool top = (x >= 0 && x < size && y >= 0 && y < size) ? qrcodegen_getModule(qr, x, y) : false;
-            bool bot = (x >= 0 && x < size && (y + 1) >= 0 && (y + 1) < size) ? qrcodegen_getModule(qr, x, y + 1) : false;
-            if (top && bot) {
-                printf("\xE2\x96\x88"); // █
-            } else if (top && !bot) {
-                printf("\xE2\x96\x80"); // ▀
-            } else if (!top && bot) {
-                printf("\xE2\x96\x84"); // ▄
-            } else {
-                printf(" ");
+    gfx_rounded_rect(ox - 8, oy - 8, draw_w + 16, draw_w + 16, 10, DB_BG());
+    gfx_rounded_rect_outline(ox - 8, oy - 8, draw_w + 16, draw_w + 16, 10, 1, DB_BORDER());
+
+    uint32_t black = gfx_rgb(0, 0, 0);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            if (qrcodegen_getModule(qr, x, y)) {
+                gfx_rect(ox + (x + border) * cell, oy + (y + border) * cell, cell, cell, black);
             }
         }
-        printf("\x1b[0m\n");
     }
-    (void)total;
+}
+
+void drawDropboxChrome(const std::string& current_path, bool protect_configs) {
+    gfx_clear(DB_BG());
+
+    // Left Warm-Stone Sidebar (authentic Dropbox layout)
+    int sb_w = 240;
+    gfx_rect(0, 0, sb_w, GFX_H, DB_SIDEBAR());
+    gfx_vline(sb_w, 0, GFX_H, DB_BORDER());
+
+    // Dropbox brand mark + title
+    gfx_icon_dropbox_box(24, 20, 32, DB_BLUE());
+    gfx_text(68, 22, 23.0f, DB_TEXT(), "DropNX");
+
+    // Sidebar nav items
+    gfx_rounded_rect(14, 82, sb_w - 28, 40, 8, DB_HOVER_SB());
+    gfx_icon_folder(28, 93, 18, DB_TEXT());
+    gfx_text(58, 93, 16.0f, DB_TEXT(), "Todos os arquivos");
+
+    gfx_circle(37, 148, 6, protect_configs ? DB_GREEN() : DB_RED());
+    gfx_text(58, 139, 15.0f, DB_MUTED(), protect_configs ? "Proteção: ON [Y]" : "Proteção: OFF [Y]");
+
+    gfx_text(28, 184, 15.0f, DB_MUTED(), "[-] Trocar conta");
+
+    // One-click Save Backup button (creates/reuses "/Switch Saves Backup")
+    gfx_rounded_rect(18, 232, sb_w - 36, 44, 8, DB_BLUE());
+    gfx_text_centered(18 + (sb_w - 36) / 2, 245, 15.0f, DB_BG(), "[ZR] Backup Saves");
+
+    // Bottom SD storage panel
+    gfx_hline(20, 560, sb_w - 40, DB_BORDER());
+    gfx_text(24, 578, 15.0f, DB_TEXT(), "Cartão SD");
+    std::string free_s = fmtSize(getSdFreeBytes()) + " disponíveis";
+    gfx_text(24, 602, 14.0f, DB_MUTED(), free_s.c_str());
+    gfx_rounded_rect(24, 628, sb_w - 48, 6, 3, DB_BORDER());
+    gfx_rounded_rect(24, 628, (sb_w - 48) * 65 / 100, 6, 3, DB_BLUE());
+
+    // Top White Header with Breadcrumb + Primary Dropbox Blue Action Button
+    int main_x = sb_w;
+    int main_w = GFX_W - main_x;
+    gfx_hline(main_x, 72, main_w, DB_BORDER());
+
+    std::string crumb = current_path.empty() ? "Dropbox / Todos os arquivos" : ("Dropbox" + current_path);
+    gfx_text_clipped(main_x + 28, 24, main_w - 230, 22.0f, DB_TEXT(), crumb.c_str());
+
+    // Primary Blue Dropbox Button "[X] Atualizar"
+    gfx_rounded_rect(GFX_W - 178, 18, 150, 38, 8, DB_BLUE());
+    gfx_text_centered(GFX_W - 103, 28, 16.0f, DB_BG(), "[X] Atualizar");
+}
+
+void drawUI(const std::string& current_path,
+            const std::vector<DropboxEntry>& entries,
+            int selected,
+            bool protect_configs,
+            const std::string& status_msg) {
+    gfx_begin_frame();
+    drawDropboxChrome(current_path, protect_configs);
+
+    int main_x = 240;
+    int main_w = GFX_W - main_x;
+    int list_y = 84;
+
+    // Column Header Row
+    gfx_text(main_x + 68, list_y + 8, 15.0f, DB_MUTED(), "Nome");
+    gfx_text(main_x + main_w - 260, list_y + 8, 15.0f, DB_MUTED(), "Tipo");
+    gfx_text(main_x + main_w - 135, list_y + 8, 15.0f, DB_MUTED(), "Tamanho");
+    gfx_hline(main_x + 24, list_y + 36, main_w - 48, DB_BORDER());
+
+    int start = 0;
+    if (selected >= VISIBLE_ROWS) start = selected - VISIBLE_ROWS + 1;
+
+    if (entries.empty()) {
+        gfx_text_centered(main_x + main_w / 2, 360, 18.0f, DB_MUTED(),
+                          "Esta pasta está vazia — adicione arquivos no seu Dropbox.");
+    } else {
+        int row_h = 56;
+        for (int i = start; i < static_cast<int>(entries.size()) && i < start + VISIBLE_ROWS; ++i) {
+            int r = i - start;
+            int ry = list_y + 42 + r * row_h;
+            const auto& e = entries[i];
+            bool sel = (i == selected);
+            std::string tag = isVideoFile(e.name) ? "[VID]" : fileKindTag(e.name, e.is_folder);
+            std::string sz = e.is_folder ? "—" : fmtSize(e.size);
+
+            if (sel) {
+                gfx_rounded_rect(main_x + 18, ry, main_w - 36, row_h - 4, 8, DB_SEL_BG());
+                gfx_rect(main_x + 18, ry + 6, 4, row_h - 16, DB_BLUE());
+            } else {
+                gfx_hline(main_x + 28, ry + row_h - 2, main_w - 56, DB_BORDER());
+            }
+
+            // Classic Dropbox blue folder or file icon
+            if (e.is_folder) {
+                gfx_icon_folder(main_x + 34, ry + 15, 22, DB_BLUE());
+            } else {
+                bool is_arch = (tag == "[ZIP]");
+                uint32_t ic = (tag == "[NSP]" || tag == "[ROM]") ? DB_AMBER()
+                            : (tag != "[ARQ]") ? DB_BLUE() : DB_MUTED();
+                gfx_icon_file(main_x + 34, ry + 14, 24, ic, is_arch);
+            }
+
+            // Filename
+            gfx_text_clipped(main_x + 70, ry + 16, main_w - 345, 17.0f, DB_TEXT(), e.name.c_str());
+
+            // Type badge
+            gfx_rounded_rect(main_x + main_w - 264, ry + 14, 68, 24, 6, sel ? DB_BG() : DB_SIDEBAR());
+            gfx_text_centered(main_x + main_w - 230, ry + 18, 13.0f, sel ? DB_BLUE() : DB_MUTED(), tag.c_str());
+
+            // Size
+            gfx_text(main_x + main_w - 135, ry + 17, 15.0f, DB_MUTED(), sz.c_str());
+        }
+
+        if (static_cast<int>(entries.size()) > VISIBLE_ROWS) {
+            int track_h = VISIBLE_ROWS * row_h - 12;
+            int thumb_h = std::max(28, (track_h * VISIBLE_ROWS) / static_cast<int>(entries.size()));
+            int thumb_y = list_y + 44 + ((track_h - thumb_h) * start) / std::max(1, static_cast<int>(entries.size()) - VISIBLE_ROWS);
+            gfx_rounded_rect(GFX_W - 12, thumb_y, 4, thumb_h, 2, DB_BLUE());
+        }
+    }
+
+    // Bottom footer bar
+    gfx_hline(main_x, 636, main_w, DB_BORDER());
+    std::string dest_preview = "-";
+    if (!entries.empty() && !entries[selected].is_folder) {
+        dest_preview = isVideoFile(entries[selected].name)
+            ? "Streaming de vídeo direto (FFmpeg 720p)"
+            : previewInstallTarget(entries[selected].name, entries[selected].size);
+    }
+    std::string bottom_top = "Destino auto: " + dest_preview + "   •   " + status_msg;
+    gfx_text_clipped(main_x + 28, 648, main_w - 56, 15.0f, DB_BLUE(), bottom_top.c_str());
+    gfx_text(main_x + 28, 678, 15.0f, DB_MUTED(),
+             "[A] Abrir/Baixar  [B] Voltar  [X] Atualizar  [Y] Proteção  [ZR] Backup Saves  [-] Conta  [+] Sair");
+
+    gfx_end_frame();
+}
+
+void drawDropboxModal(const std::string& title, const std::string& l1, const std::string& l2,
+                      double pct, uint32_t accent, const std::string& hint) {
+    gfx_begin_frame();
+    drawDropboxChrome("", true);
+    gfx_rect(0, 0, GFX_W, GFX_H, DB_OVERLAY());
+
+    int mw = 680, mh = 248;
+    int mx = (GFX_W - mw) / 2;
+    int my = (GFX_H - mh) / 2;
+    gfx_rounded_rect(mx, my, mw, mh, 14, DB_BG());
+    gfx_rounded_rect_outline(mx, my, mw, mh, 14, 2, accent);
+
+    gfx_text_clipped(mx + 28, my + 24, mw - 56, 22.0f, DB_TEXT(), title.c_str());
+    if (!l1.empty()) gfx_text_clipped(mx + 28, my + 66, mw - 56, 16.0f, DB_MUTED(), l1.c_str());
+    if (!l2.empty()) gfx_text_clipped(mx + 28, my + 94, mw - 56, 15.0f, DB_MUTED(), l2.c_str());
+
+    if (pct >= 0.0) {
+        int bx = mx + 28, by = my + 140, bw = mw - 56, bh = 14;
+        gfx_rounded_rect(bx, by, bw, bh, 7, DB_SIDEBAR());
+        int fill = static_cast<int>((bw * std::clamp(pct, 0.0, 100.0)) / 100.0);
+        if (fill > 0) gfx_rounded_rect(bx, by, fill, bh, 7, accent);
+    }
+
+    if (!hint.empty()) gfx_text(mx + 28, my + mh - 40, 15.0f, DB_BLUE(), hint.c_str());
+    gfx_end_frame();
 }
 
 bool runGuidedSetup(DropboxClient& client, PadState& pad) {
-    // Passo 1: Guia claro na tela para criar o proprio app gratis no Dropbox (sem limite de 500 usuarios)
     std::string app_key;
     std::string err_msg;
 
     while (appletMainLoop()) {
-        consoleClear();
-        printf("\x1b[1;36m================================================================================\x1b[0m\n");
-        printf("\x1b[1;37m  DROPNX v1.1  |  Configuracao Rapida (100%% no Switch, sem PC!)\x1b[0m\n");
-        printf("\x1b[1;36m================================================================================\x1b[0m\n\n");
-        printf("  \x1b[1;33mPASSO 1 — Crie seu app gratis no Dropbox (pelo celular, leva 1 minuto):\x1b[0m\n");
-        printf("   1. Abra: \x1b[1;32mdropbox.com/developers/apps/create\x1b[0m\n");
-        printf("   2. Escolha: \x1b[1;37mScoped access\x1b[0m -> \x1b[1;37mFull Dropbox\x1b[0m -> Nome: \x1b[1;37mDropNX\x1b[0m\n");
-        printf("   3. Na aba \x1b[1;37mPermissions\x1b[0m (Escopos individuais), marque APENAS:\n");
-        printf("      [x] files.metadata.read   e   [x] files.content.read\n");
-        printf("      (NAO marque nada em Team/Equipe!) -> clique em \x1b[1;37mSalvar\x1b[0m\n");
-        printf("   4. Na aba \x1b[1;37mSettings\x1b[0m (Configuracoes), copie a sua \x1b[1;32mApp key\x1b[0m.\n\n");
-        printf("  ----------------------------------------------------------------------------\n");
-        printf("   \x1b[1;36m[A]\x1b[0m Digitar minha App key (gera o QR Code na hora)\n");
-        printf("   \x1b[1;31m[+]\x1b[0m Sair\n\n");
+        gfx_begin_frame();
+        gfx_clear(DB_SIDEBAR());
+
+        int cw = 880, ch = 520;
+        int cx = (GFX_W - cw) / 2, cy = (GFX_H - ch) / 2;
+        gfx_rounded_rect(cx, cy, cw, ch, 16, DB_BG());
+        gfx_rounded_rect_outline(cx, cy, cw, ch, 16, 1, DB_BORDER());
+
+        gfx_icon_dropbox_box(cx + 36, cy + 30, 34, DB_BLUE());
+        gfx_text(cx + 84, cy + 34, 26.0f, DB_TEXT(), "DropNX — Conectar ao Dropbox");
+        gfx_hline(cx + 36, cy + 84, cw - 72, DB_BORDER());
+
+        gfx_text(cx + 36, cy + 104, 18.0f, DB_BLUE(), "PASSO 1 — Crie seu app grátis no Dropbox (1 min no celular):");
+        gfx_text(cx + 44, cy + 142, 16.0f, DB_TEXT(), "1. Abra dropbox.com/developers/apps/create");
+        gfx_text(cx + 44, cy + 174, 16.0f, DB_TEXT(), "2. Escolha: Scoped access -> Full Dropbox -> Nome: DropNX");
+        gfx_text(cx + 44, cy + 206, 16.0f, DB_TEXT(), "3. Em Permissions, marque: files.metadata.read, files.content.read e files.content.write");
+        gfx_text(cx + 44, cy + 238, 16.0f, DB_TEXT(), "4. Clique em Salvar -> aba Settings -> copie sua App key");
+        gfx_text(cx + 44, cy + 270, 16.0f, DB_TEXT(), "5. Aperte [A] abaixo para gerar o QR Code de login.");
+
         if (!err_msg.empty()) {
-            printf("  \x1b[1;31mAviso: %s\x1b[0m\n", err_msg.c_str());
+            gfx_rounded_rect(cx + 36, cy + 320, cw - 72, 44, 8, gfx_rgb(253, 237, 237));
+            gfx_text_clipped(cx + 52, cy + 333, cw - 104, 15.0f, DB_RED(), ("Aviso: " + err_msg).c_str());
         }
-        consoleUpdate(nullptr);
+
+        gfx_rounded_rect(cx + 36, cy + ch - 82, 420, 48, 8, DB_BLUE());
+        gfx_text_centered(cx + 36 + 210, cy + ch - 67, 17.0f, DB_BG(), "[A] Digitar minha App key (gerar QR)");
+
+        gfx_rounded_rect(cx + cw - 176, cy + ch - 82, 140, 48, 8, DB_SIDEBAR());
+        gfx_text_centered(cx + cw - 106, cy + ch - 67, 17.0f, DB_TEXT(), "[+] Sair");
+
+        gfx_end_frame();
 
         while (appletMainLoop()) {
             padUpdate(&pad);
             u64 kDown = padGetButtonsDown(&pad);
             if (kDown & HidNpadButton_Plus) return false;
             if (kDown & HidNpadButton_A) {
-                if (showKeyboard("Dropbox App Key", "Cole/digite sua App key (ex: 9x8y7z...)", app_key)) {
+                if (showKeyboard("Dropbox App Key", "Cole/digite sua App key", app_key)) {
                     break;
                 }
             }
+            svcSleepThread(16000000ULL);
         }
         if (app_key.empty()) continue;
 
-        // Passo 2: Gerar par PKCE + exibir QR Code na tela do Switch
         std::string verifier, challenge;
         DropboxClient::generatePkcePair(verifier, challenge);
         std::string auth_url = DropboxClient::buildPkceAuthUrl(app_key, challenge);
 
-        consoleClear();
-        printf("\x1b[1;36m  PASSO 2 — Escaneie o QR Code no celular e autorize o Dropbox:\x1b[0m\n\n");
-        drawQrCode(auth_url);
-        printf("\n  1. Aponte a camera do celular para o QR Code acima\n");
-        printf("  2. Clique em \x1b[1;32mPermitir\x1b[0m -> copie o codigo que aparecer no celular\n");
-        printf("  3. Aperte \x1b[1;36m[A]\x1b[0m para digitar o codigo no Switch  |  \x1b[1;33m[B]\x1b[0m Voltar  |  \x1b[1;31m[+]\x1b[0m Sair\n");
-        consoleUpdate(nullptr);
+        gfx_begin_frame();
+        gfx_clear(DB_SIDEBAR());
+        int qw = 920, qh = 520;
+        int qx = (GFX_W - qw) / 2, qy = (GFX_H - qh) / 2;
+        gfx_rounded_rect(qx, qy, qw, qh, 16, DB_BG());
+        gfx_rounded_rect_outline(qx, qy, qw, qh, 16, 1, DB_BORDER());
+
+        gfx_icon_dropbox_box(qx + 36, qy + 28, 30, DB_BLUE());
+        gfx_text(qx + 80, qy + 30, 24.0f, DB_TEXT(), "PASSO 2 — Escaneie o QR Code no celular");
+
+        drawQrCodeGfx(auth_url, qx + 210, qy + 280, 290);
+
+        int rx = qx + 400;
+        gfx_text(rx, qy + 132, 17.0f, DB_TEXT(), "1. Aponte a câmera do celular para o QR Code");
+        gfx_text(rx, qy + 172, 17.0f, DB_TEXT(), "2. Clique em 'Permitir' no Dropbox");
+        gfx_text(rx, qy + 212, 17.0f, DB_TEXT(), "3. Copie o código exibido no celular");
+        gfx_text(rx, qy + 252, 17.0f, DB_TEXT(), "4. Aperte [A] para digitar o código aqui");
+
+        gfx_rounded_rect(rx, qy + 312, 300, 48, 8, DB_BLUE());
+        gfx_text_centered(rx + 150, qy + 327, 17.0f, DB_BG(), "[A] Digitar código");
+        gfx_text(rx, qy + 420, 15.0f, DB_MUTED(), "[B] Voltar    |    [+] Sair");
+        gfx_end_frame();
 
         bool retry_step1 = false;
         while (appletMainLoop()) {
@@ -166,14 +363,10 @@ bool runGuidedSetup(DropboxClient& client, PadState& pad) {
             }
             if (kDown & HidNpadButton_A) {
                 std::string auth_code;
-                if (!showKeyboard("Codigo do Dropbox", "Digite o codigo mostrado no celular", auth_code)) {
+                if (!showKeyboard("Código do Dropbox", "Digite o código mostrado no celular", auth_code)) {
                     continue;
                 }
-
-                consoleClear();
-                printf("\n  Conectando ao Dropbox (OAuth PKCE)...\n");
-                consoleUpdate(nullptr);
-
+                drawDropboxModal("Conectando ao Dropbox...", "Validando token OAuth PKCE...", "", -1.0, DB_BLUE(), "");
                 std::string err;
                 if (client.exchangePkceCode(app_key, auth_code, verifier, "", err)) {
                     std::string serr;
@@ -185,69 +378,20 @@ bool runGuidedSetup(DropboxClient& client, PadState& pad) {
                     break;
                 }
             }
+            svcSleepThread(16000000ULL);
         }
         if (retry_step1) continue;
     }
     return false;
 }
 
-void drawUI(const std::string& current_path,
-            const std::vector<DropboxEntry>& entries,
-            int selected,
-            bool protect_configs,
-            const std::string& status_msg) {
-    consoleClear();
-    printf("\x1b[1;36m================================================================================\x1b[0m\n");
-    printf("\x1b[1;37m  DROPNX v1.2  |  Dropbox -> Switch Universal Smart Installer\x1b[0m\n");
-    printf("\x1b[1;36m================================================================================\x1b[0m\n");
-    printf(" Pasta: \x1b[1;33m%s\x1b[0m\n", current_path.empty() ? "/" : current_path.c_str());
-    printf(" Protecao configs/saves: %s\n",
-           protect_configs ? "\x1b[1;32mATIVADA\x1b[0m (nao sobrescreve .ini/.toml/.sav)"
-                           : "\x1b[1;31mDESATIVADA\x1b[0m (sobrescreve tudo)");
-    printf("--------------------------------------------------------------------------------\n");
-
-    const int visible_rows = 26;
-    int start = 0;
-    if (selected >= visible_rows) {
-        start = selected - visible_rows + 1;
-    }
-
-    if (entries.empty()) {
-        printf("\n  (Pasta vazia — jogue .zip, .nro, .nsp, .ovl, .nxtheme ou ROMs aqui!)\n");
-    } else {
-        for (int i = start; i < static_cast<int>(entries.size()) && i < start + visible_rows; ++i) {
-            const auto& e = entries[i];
-            std::string tag = fileKindTag(e.name, e.is_folder);
-            std::string sz = e.is_folder ? "" : fmtSize(e.size);
-            std::string display_name = e.name.size() > 54 ? e.name.substr(0, 51) + "..." : e.name;
-
-            if (i == selected) {
-                printf("\x1b[7m > %-5s %-54s %12s \x1b[0m\n", tag.c_str(), display_name.c_str(), sz.c_str());
-            } else {
-                const char* color = e.is_folder ? "\x1b[1;34m" :
-                                    (tag == "[NSP]" || tag == "[ROM]") ? "\x1b[1;33m" :
-                                    (tag != "[ARQ]") ? "\x1b[1;32m" : "\x1b[0;37m";
-                printf("   %s%-5s\x1b[0m %-54s %12s\n", color, tag.c_str(), display_name.c_str(), sz.c_str());
-            }
-        }
-    }
-
-    std::string dest_preview = "-";
-    if (!entries.empty() && !entries[selected].is_folder) {
-        dest_preview = previewInstallTarget(entries[selected].name, entries[selected].size);
-    }
-
-    printf("\x1b[37;1H--------------------------------------------------------------------------------\n");
-    printf(" Destino auto: \x1b[1;36m%s\x1b[0m\n", dest_preview.c_str());
-    printf(" [A] Abrir/Baixar [B] Voltar [X] Atualizar [Y] Protecao [-] Trocar Conta [+] Sair\n");
-    printf(" Status: \x1b[1;37m%s\x1b[0m", status_msg.c_str());
-    consoleUpdate(nullptr);
-}
-
 } // namespace
 
 int main(int argc, char* argv[]) {
-    consoleInit(nullptr);
+    (void)argc;
+    (void)argv;
+
+    gfx_init();
     socketInitializeDefault();
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
@@ -262,13 +406,11 @@ int main(int argc, char* argv[]) {
     std::string err;
     bool ready = false;
 
-    printf("DROPNX v1.1 — Iniciando...\n");
-    consoleUpdate(nullptr);
+    drawDropboxModal("Iniciando DropNX...", "Conectando à sua conta Dropbox...", "", -1.0, DB_BLUE(), "");
 
     if (client.loadConfig(CONFIG_PATH, err) && client.authenticate(err)) {
         ready = true;
     } else {
-        // Sem config.json ou token invalido -> abre assistente QR Code no proprio Switch!
         ready = runGuidedSetup(client, pad);
     }
 
@@ -276,24 +418,21 @@ int main(int argc, char* argv[]) {
     bool protect_configs = true;
     std::vector<DropboxEntry> entries;
     int selected = 0;
-    std::string status = "Pronto.";
+    std::string status = "Pronto";
 
     auto reload = [&]() {
-        status = "Carregando pasta do Dropbox...";
-        drawUI(current_path, entries, selected, protect_configs, status);
+        drawDropboxModal("Carregando Dropbox...", current_path.empty() ? "/" : current_path, "", -1.0, DB_BLUE(), "");
         std::string lerr;
         if (client.listFolder(current_path, entries, lerr)) {
             selected = 0;
-            status = std::to_string(entries.size()) + " item(ns) encontrados.";
+            status = std::to_string(entries.size()) + " item(ns)";
         } else {
             status = "ERRO: " + lerr;
         }
         drawUI(current_path, entries, selected, protect_configs, status);
     };
 
-    if (ready) {
-        reload();
-    }
+    if (ready) reload();
 
     while (appletMainLoop() && ready) {
         padUpdate(&pad);
@@ -326,6 +465,42 @@ int main(int argc, char* argv[]) {
         } else if (kDown & HidNpadButton_Y) {
             protect_configs = !protect_configs;
             drawUI(current_path, entries, selected, protect_configs, status);
+        } else if (kDown & HidNpadButton_ZR) {
+            std::string root_base = client.config().root_path;
+            std::string backup_dir = root_base + "/Switch Saves Backup";
+            drawDropboxModal("Backup de Saves do Switch", "Verificando pasta '" + backup_dir + "' no Dropbox...",
+                             "Se já existir, será feito backup rápido atualizando os saves.", -1.0, DB_BLUE(), "");
+            std::string berr;
+            if (!client.ensureFolder(backup_dir, berr)) {
+                status = "Backup falhou: " + berr;
+                drawUI(current_path, entries, selected, protect_configs, status);
+                continue;
+            }
+            SaveBackupStats stats;
+            bool ok = runSwitchSavesBackup(
+                TMP_DIR,
+                [&](const std::string& zip_name, const std::string& local_zip, std::string& uerr) {
+                    return client.uploadFile(backup_dir + "/" + zip_name, local_zip, uerr);
+                },
+                [&](int cur, int tot, const std::string& game, const std::string& stage) {
+                    padUpdate(&pad);
+                    if (padGetButtonsDown(&pad) & HidNpadButton_B) return false;
+                    double pct = (tot > 0) ? (static_cast<double>(cur) * 100.0 / static_cast<double>(tot)) : 0.0;
+                    drawDropboxModal("Backup de Saves (" + std::to_string(cur) + "/" + std::to_string(tot) + ")",
+                                     game, stage, pct, DB_BLUE(), "Aperte [B] para cancelar");
+                    return true;
+                },
+                stats, berr);
+            if (stats.cancelled) {
+                status = "Backup cancelado (" + std::to_string(stats.uploaded_ok) + " saves enviados).";
+                reload();
+            } else if (ok) {
+                status = "Backup concluido! " + std::to_string(stats.uploaded_ok) + " save(s) em '" + backup_dir + "'.";
+                reload();
+            } else {
+                status = "Erro no backup: " + berr;
+                drawUI(current_path, entries, selected, protect_configs, status);
+            }
         } else if (kDown & HidNpadButton_B) {
             std::string par = parentPath(current_path);
             if (par != current_path) {
@@ -342,29 +517,45 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            if (target.size > FAT32_MAX_BYTES) {
-                status = "Arquivo > 4 GB (limite do SD FAT32). Divida ou compacte em partes menores.";
+            if (isVideoFile(target.name)) {
+                drawDropboxModal("Preparando streaming...", target.name, "Gerando link direto no Dropbox...", -1.0, DB_BLUE(), "");
+                std::string temp_url, verr;
+                if (!client.getTemporaryLink(target.path_display, temp_url, verr)) {
+                    status = "Streaming erro: " + verr;
+                } else if (!playVideoStream(temp_url, "", target.size, target.name, pad, verr)) {
+                    status = "Streaming erro: " + verr;
+                } else {
+                    status = "Streaming encerrado: " + target.name;
+                }
                 drawUI(current_path, entries, selected, protect_configs, status);
                 continue;
             }
 
-            consoleClear();
-            printf("\x1b[1;36m=== BAIXANDO DO DROPBOX ===\x1b[0m\n\n");
-            printf(" Arquivo: %s (%s)\n", target.name.c_str(), fmtSize(target.size).c_str());
-            printf(" Destino: %s\n", previewInstallTarget(target.name, target.size).c_str());
-            printf(" Conectando...\n");
-            consoleUpdate(nullptr);
+            if (target.size > FAT32_MAX_BYTES) {
+                status = "Arquivo > 4 GB (limite do SD FAT32).";
+                drawUI(current_path, entries, selected, protect_configs, status);
+                continue;
+            }
 
+            drawDropboxModal("Baixando do Dropbox...", target.name,
+                             "Destino: " + previewInstallTarget(target.name, target.size), 0.0, DB_BLUE(), "");
+
+            u64 last_tick = 0;
             std::string derr;
             bool ok = client.downloadFile(
                 target.path_display,
                 TMP_FILE,
                 target.size,
                 [&](uint64_t dl, uint64_t tot, double speed) {
-                    int pct = (tot > 0) ? static_cast<int>((dl * 100) / tot) : 0;
-                    printf("\r Progresso: %3d%%  (%s / %s)  %.2f MB/s   ",
-                           pct, fmtSize(dl).c_str(), fmtSize(tot).c_str(), speed);
-                    consoleUpdate(nullptr);
+                    u64 now = armGetSystemTick();
+                    if (armTicksToNs(now - last_tick) < 160000000ULL && dl < tot) return;
+                    last_tick = now;
+                    double pct = (tot > 0) ? (static_cast<double>(dl) * 100.0 / static_cast<double>(tot)) : 0.0;
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(1) << pct << "%   •   "
+                        << fmtSize(dl) << " / " << fmtSize(tot) << "   •   "
+                        << std::setprecision(2) << speed << " MB/s";
+                    drawDropboxModal("Baixando do Dropbox...", target.name, oss.str(), pct, DB_BLUE(), "");
                 },
                 derr);
 
@@ -374,9 +565,7 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            printf("\n\n\x1b[1;32mDownload concluido!\x1b[0m Instalando no destino certo...\n");
-            consoleUpdate(nullptr);
-
+            u64 ext_tick = 0;
             InstallReport rep;
             std::string ierr;
             bool iok = installFileSmart(
@@ -385,9 +574,13 @@ int main(int argc, char* argv[]) {
                 target.size,
                 protect_configs,
                 [&](int cur, int tot, const std::string& fname) {
-                    std::string short_f = fname.size() > 44 ? "..." + fname.substr(fname.size() - 41) : fname;
-                    printf("\r Extraindo %d/%d: %-44s", cur, tot, short_f.c_str());
-                    consoleUpdate(nullptr);
+                    u64 now = armGetSystemTick();
+                    if (armTicksToNs(now - ext_tick) < 120000000ULL && cur < tot) return;
+                    ext_tick = now;
+                    double pct = (tot > 0) ? (static_cast<double>(cur) * 100.0 / static_cast<double>(tot)) : 0.0;
+                    drawDropboxModal("Instalando no cartão SD...",
+                                     "Arquivo " + std::to_string(cur) + " / " + std::to_string(tot),
+                                     fname, pct, DB_GREEN(), "");
                 },
                 rep,
                 ierr);
@@ -396,15 +589,15 @@ int main(int argc, char* argv[]) {
                 status = "OK -> " + rep.target_path + (rep.note.empty() ? "" : " (" + rep.note + ")");
             } else {
                 remove(TMP_FILE);
-                status = "Erro na instalacao: " + ierr;
+                status = "Erro na instalação: " + ierr;
             }
-
             drawUI(current_path, entries, selected, protect_configs, status);
         }
+        svcSleepThread(16000000ULL);
     }
 
     curl_global_cleanup();
     socketExit();
-    consoleExit(nullptr);
+    gfx_exit();
     return 0;
 }

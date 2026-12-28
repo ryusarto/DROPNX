@@ -97,7 +97,7 @@ std::string DropboxClient::buildPkceAuthUrl(const std::string& app_key, const st
            "&response_type=code&token_access_type=offline"
            "&code_challenge=" + urlEncode(challenge) +
            "&code_challenge_method=S256"
-           "&scope=files.metadata.read%20files.content.read";
+           "&scope=files.metadata.read%20files.content.read%20files.content.write";
 }
 
 bool DropboxClient::loadConfig(const std::string& config_path, std::string& error_out) {
@@ -426,5 +426,167 @@ bool DropboxClient::downloadFile(const std::string& dropbox_path, const std::str
         double speed = secs > 0.05 ? (ctx.downloaded / (1024.0 * 1024.0)) / secs : 0.0;
         on_progress(ctx.downloaded, ctx.total ? ctx.total : ctx.downloaded, speed);
     }
+    return true;
+}
+
+bool DropboxClient::ensureFolder(const std::string& folder_path, std::string& error_out) {
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error_out = "Falha ao inicializar libcurl.";
+        return false;
+    }
+
+    std::string body = "{\"path\":" + jsonEscape(folder_path) + ",\"autorename\":false}";
+    std::string response;
+    struct curl_slist* headers = nullptr;
+    std::string auth_hdr = "Authorization: Bearer " + cfg_.access_token;
+    headers = curl_slist_append(headers, auth_hdr.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://api.dropboxapi.com/2/files/create_folder_v2");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        error_out = std::string("Erro de rede ao criar pasta: ") + curl_easy_strerror(res);
+        return false;
+    }
+    // 200 = created; 409 with "conflict" = folder already exists (reuse it!)
+    if (http_code == 200) return true;
+    if (http_code == 409 && response.find("conflict") != std::string::npos) return true;
+    if (http_code == 401 || http_code == 403 || response.find("missing_scope") != std::string::npos) {
+        error_out = "Sem permissao files.content.write. Marque no Dropbox e aperte [-] para reconectar.";
+        return false;
+    }
+    error_out = "Erro ao criar pasta Dropbox (HTTP " + std::to_string(http_code) + ")";
+    return false;
+}
+
+bool DropboxClient::uploadFile(const std::string& dropbox_path, const std::string& local_path, std::string& error_out) {
+    FILE* fp = fopen(local_path.c_str(), "rb");
+    if (!fp) {
+        error_out = "Nao foi possivel ler ZIP temporario do save.";
+        return false;
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(fp);
+        error_out = "ZIP de save vazio.";
+        return false;
+    }
+    std::string file_data(static_cast<size_t>(sz), '\0');
+    size_t rd = fread(&file_data[0], 1, static_cast<size_t>(sz), fp);
+    fclose(fp);
+    file_data.resize(rd);
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error_out = "Falha ao inicializar libcurl.";
+        return false;
+    }
+
+    std::string response;
+    struct curl_slist* headers = nullptr;
+    std::string auth_hdr = "Authorization: Bearer " + cfg_.access_token;
+    std::string api_arg = "Dropbox-API-Arg: {\"path\":" + jsonEscape(dropbox_path) +
+                          ",\"mode\":\"overwrite\",\"autorename\":false,\"mute\":true}";
+    headers = curl_slist_append(headers, auth_hdr.c_str());
+    headers = curl_slist_append(headers, api_arg.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://content.dropboxapi.com/2/files/upload");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, file_data.data());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(file_data.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        error_out = std::string("Erro de rede no upload: ") + curl_easy_strerror(res);
+        return false;
+    }
+    if (http_code == 401 || http_code == 403 || response.find("missing_scope") != std::string::npos) {
+        error_out = "Sem permissao files.content.write. Marque no Dropbox e aperte [-] para reconectar.";
+        return false;
+    }
+    if (http_code != 200) {
+        error_out = "Upload Dropbox falhou (HTTP " + std::to_string(http_code) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool DropboxClient::getTemporaryLink(const std::string& dropbox_path, std::string& url_out, std::string& error_out) {
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error_out = "Falha ao inicializar libcurl.";
+        return false;
+    }
+
+    std::string body = "{\"path\":" + jsonEscape(dropbox_path) + "}";
+    std::string response;
+    struct curl_slist* headers = nullptr;
+    std::string auth_hdr = "Authorization: Bearer " + cfg_.access_token;
+    headers = curl_slist_append(headers, auth_hdr.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://api.dropboxapi.com/2/files/get_temporary_link");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK || http_code != 200) {
+        error_out = "Erro ao gerar link de streaming Dropbox (HTTP " + std::to_string(http_code) + ")";
+        return false;
+    }
+
+    json_error_t jerr;
+    json_t* root = json_loads(response.c_str(), 0, &jerr);
+    if (!root) {
+        error_out = "JSON invalido do Dropbox.";
+        return false;
+    }
+    json_t* link = json_object_get(root, "link");
+    if (!link || !json_is_string(link)) {
+        json_decref(root);
+        error_out = "Link temporario ausente.";
+        return false;
+    }
+    url_out = json_string_value(link);
+    json_decref(root);
     return true;
 }

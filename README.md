@@ -1,6 +1,6 @@
 # DropNX
 
-**Native Nintendo Switch (Atmosphère) homebrew client for Dropbox** with an on-console **QR Code OAuth 2.0 PKCE** setup and a **Universal Smart Installer** for ports, homebrews, overlays, themes, Switch packages, and emulator ROMs — no PC, USB cable, or external server required.
+**Native Nintendo Switch (Atmosphère) homebrew client for Dropbox** featuring a **720p Dropbox-styled HUD**, on-console **QR Code OAuth 2.0 PKCE** setup, **1-click Switch Save Backup (`ZR`)**, **direct FFmpeg video streaming (any format)**, and a **Universal Smart Installer** for ports, homebrews, overlays, themes, Switch packages, and emulator ROMs — no PC, USB cable, or external server required.
 
 ---
 
@@ -10,6 +10,14 @@
   - On first launch (or by pressing `-`), DropNX displays a step-by-step guide to create your own free Dropbox app in 1 minute.
   - Enter only your **App Key** via the native Switch keyboard (`swkbd`) — **no `app_secret` required**.
   - DropNX generates an **OAuth 2.0 PKCE QR Code** right on your Switch screen. Scan it with your phone, tap **Allow**, enter the short code on the Switch, and a permanent `refresh_token` is saved locally to `sdmc:/config/dropnx/config.json`.
+- **Authentic 720p Dropbox HUD:**
+  - Clean 1280×720 Dropbox interface (warm stone sidebar + white canvas + `#0061FF` brand accents) rendered directly on the Switch framebuffer with the native Switch system font (`PlSharedFontType_Standard`), SD storage indicator, high-resolution QR Code setup, and progress modals.
+- **1-Click Switch Save Backup (`ZR`):**
+  - Press **`ZR`** to automatically create `/Switch Saves Backup` in your Dropbox root (or reuse the existing folder on subsequent runs for fast overwrite backups).
+  - Enumerates all user account saves (`FsSaveDataSpaceId_User`), resolves real game titles, zips each save into `<GameName>_<TitleID>.zip`, and uploads them directly.
+- **Direct Video Streaming (`[VID]` — Any Format via FFmpeg 7):**
+  - Press **`A`** on any video file (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, `.flv`, `.ts`, `.m4v`, `.wmv`, `.ogv`, `.mpg`, `.3gp`, `.m2ts`) to stream it directly via Dropbox temporary CDN links without downloading to the SD card — **works even for videos larger than 4 GB on FAT32 SD cards**.
+  - Uses a custom `libcurl` `AVIOContext` with 1 MB range caching + HTTP `Range` seek, 3-thread FFmpeg decoding (H.264, H.265/HEVC, VP8/VP9, AV1 via `dav1d`, AAC, MP3, Opus, AC3, FLAC), 720p aspect-preserving playback, 48 kHz stereo `audout` audio, and an auto-hiding player HUD (`A` Play/Pause, `←/→` ±10s, `L/R` ±60s, `Y` toggle HUD, `B` exit).
 - **Direct Streaming Downloads to SD:**
   - Streams files directly to `sdmc:/switch/dropnx/tmp/` using a 256 KB write buffer so large ports never exhaust the Switch's 4 GB RAM.
   - Automatic FAT32 4 GiB single-file limit check before downloading.
@@ -47,6 +55,7 @@
    - Under **Permissions** (*Individual Scopes* only — leave *Team Scopes* unchecked!), enable:
      - `files.metadata.read`
      - `files.content.read`
+     - `files.content.write` *(needed for 1-click Save Backup)*
    - Click **Submit / Save**.
    - Copy your **App key** from the **Settings** tab.
    - Press `A` in DropNX, type your **App key**, scan the **QR Code** shown on the Switch, tap **Allow**, and enter the authorization code.
@@ -61,12 +70,23 @@
 | Button | Action |
 | :--- | :--- |
 | `Up / Down` | Navigate folders and files |
-| `A` | Open folder / Download & Smart Install selected file |
-| `B` | Go to parent folder |
+| `A` | Open folder / Stream video (`[VID]`) / Download & Smart Install selected file |
+| `B` | Go to parent folder (or exit video player / cancel backup) |
 | `X` | Refresh current Dropbox folder |
 | `Y` | Toggle config/save protection (`.ini`, `.toml`, `.sav`, `.cfg`, `.json`) |
+| `ZR` | **1-Click Backup of all Switch saves** to `/Switch Saves Backup` on Dropbox |
 | `-` (Minus) | Re-run QR Code setup / switch Dropbox account |
 | `+` (Plus) | Exit |
+
+### Video Player Controls (during streaming)
+
+| Button | Action |
+| :--- | :--- |
+| `A` | Play / Pause |
+| `Left / Right` | Seek -10s / +10s |
+| `L / R` | Seek -60s / +60s |
+| `Y` | Show / hide player HUD (auto-hides after 4s) |
+| `B` / `+` | Stop streaming and return to Dropbox browser |
 
 ---
 
@@ -74,13 +94,13 @@
 
 - `DropNX.nro` contains **no hardcoded tokens, keys, or personal paths**.
 - Each user authenticates with their own Dropbox app and stores credentials locally on their own SD card (`sdmc:/config/dropnx/config.json`).
-- Only read permissions (`files.metadata.read`, `files.content.read`) are requested — DropNX never modifies or deletes files in your Dropbox.
+- Requests `files.metadata.read`, `files.content.read`, and `files.content.write` (used exclusively when you press `ZR` to upload saves into `/Switch Saves Backup`).
 
 ---
 
 ## Building from Source
 
-Requires **devkitPro** (`devkitA64`, `libnx`, `switch-tools`, `switch-curl`, `switch-jansson`, `switch-zlib`, `switch-mbedtls`):
+Requires **devkitPro** (`devkitA64`, `libnx`, `switch-tools`, `switch-curl`, `switch-jansson`, `switch-zlib`, `switch-mbedtls`, `switch-ffmpeg`):
 
 ```bash
 make -j$(nproc)
