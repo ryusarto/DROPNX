@@ -23,6 +23,7 @@ auth_url = (
         "client_id": app_key,
         "token_access_type": "offline",
         "response_type": "code",
+        "scope": "files.metadata.read files.content.read",
     })
 )
 print(f"\n5. Abra esta URL no navegador e autorize:\n   {auth_url}\n")

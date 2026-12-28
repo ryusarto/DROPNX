@@ -4,11 +4,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 
 #include <curl/curl.h>
 #include <jansson.h>
+#include <mbedtls/sha256.h>
+#include <switch.h>
 
 namespace {
 
@@ -53,13 +53,58 @@ std::string jsonEscape(const std::string& s) {
     return res;
 }
 
+std::string base64UrlEncode(const uint8_t* data, size_t len) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 0x3F]);
+        out.push_back(kTbl[(v >> 12) & 0x3F]);
+        if (i + 1 < len) out.push_back(kTbl[(v >> 6) & 0x3F]);
+        if (i + 2 < len) out.push_back(kTbl[v & 0x3F]);
+    }
+    return out;
+}
+
+std::string urlEncode(const std::string& value) {
+    CURL* c = curl_easy_init();
+    if (!c) return value;
+    char* esc = curl_easy_escape(c, value.c_str(), static_cast<int>(value.size()));
+    std::string out = esc ? esc : value;
+    if (esc) curl_free(esc);
+    curl_easy_cleanup(c);
+    return out;
+}
+
 } // namespace
+
+void DropboxClient::generatePkcePair(std::string& verifier_out, std::string& challenge_out) {
+    uint8_t rnd[48] = {0};
+    randomGet(rnd, sizeof(rnd));
+    verifier_out = base64UrlEncode(rnd, sizeof(rnd));
+
+    uint8_t digest[32] = {0};
+    mbedtls_sha256(reinterpret_cast<const unsigned char*>(verifier_out.data()),
+                   verifier_out.size(), digest, 0);
+    challenge_out = base64UrlEncode(digest, sizeof(digest));
+}
+
+std::string DropboxClient::buildPkceAuthUrl(const std::string& app_key, const std::string& challenge) {
+    return "https://www.dropbox.com/oauth2/authorize?client_id=" + urlEncode(app_key) +
+           "&response_type=code&token_access_type=offline"
+           "&code_challenge=" + urlEncode(challenge) +
+           "&code_challenge_method=S256"
+           "&scope=files.metadata.read%20files.content.read";
+}
 
 bool DropboxClient::loadConfig(const std::string& config_path, std::string& error_out) {
     json_error_t jerr;
     json_t* root = json_load_file(config_path.c_str(), 0, &jerr);
     if (!root) {
-        error_out = "Nao foi possivel ler " + config_path + " (" + jerr.text + ")";
+        error_out = "Arquivo de configuracao nao encontrado.";
         return false;
     }
 
@@ -80,11 +125,88 @@ bool DropboxClient::loadConfig(const std::string& config_path, std::string& erro
 
     if (cfg_.root_path == "/") cfg_.root_path = "";
 
-    if (cfg_.access_token.empty() &&
-        (cfg_.refresh_token.empty() || cfg_.app_key.empty() || cfg_.app_secret.empty())) {
-        error_out = "config.json incompleto: preencha refresh_token+app_key+app_secret (ou access_token).";
+    // PKCE nao exige app_secret (apenas refresh_token + app_key)
+    if (cfg_.access_token.empty() && (cfg_.refresh_token.empty() || cfg_.app_key.empty())) {
+        error_out = "config.json incompleto.";
         return false;
     }
+    return true;
+}
+
+bool DropboxClient::saveConfig(const std::string& config_path, std::string& error_out) const {
+    json_t* root = json_object();
+    json_object_set_new(root, "app_key", json_string(cfg_.app_key.c_str()));
+    json_object_set_new(root, "app_secret", json_string(cfg_.app_secret.c_str()));
+    json_object_set_new(root, "refresh_token", json_string(cfg_.refresh_token.c_str()));
+    json_object_set_new(root, "access_token", json_string(""));
+    json_object_set_new(root, "root_path", json_string(cfg_.root_path.c_str()));
+
+    int rc = json_dump_file(root, config_path.c_str(), JSON_INDENT(2));
+    json_decref(root);
+    if (rc != 0) {
+        error_out = "Falha ao salvar " + config_path;
+        return false;
+    }
+    return true;
+}
+
+bool DropboxClient::exchangePkceCode(const std::string& app_key, const std::string& auth_code,
+                                     const std::string& verifier, const std::string& root_path,
+                                     std::string& error_out) {
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error_out = "Falha ao inicializar libcurl.";
+        return false;
+    }
+
+    std::string response;
+    std::string post_fields = "grant_type=authorization_code"
+                              "&code=" + urlEncode(auth_code) +
+                              "&client_id=" + urlEncode(app_key) +
+                              "&code_verifier=" + urlEncode(verifier);
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://api.dropbox.com/oauth2/token");
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post_fields.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        error_out = std::string("Erro de rede: ") + curl_easy_strerror(res);
+        return false;
+    }
+    if (http_code != 200) {
+        error_out = "Dropbox HTTP " + std::to_string(http_code) + ": " + response.substr(0, 140);
+        return false;
+    }
+
+    json_error_t jerr;
+    json_t* root = json_loads(response.c_str(), 0, &jerr);
+    if (!root) {
+        error_out = "JSON invalido do Dropbox.";
+        return false;
+    }
+    json_t* atok = json_object_get(root, "access_token");
+    json_t* rtok = json_object_get(root, "refresh_token");
+    if (!atok || !json_is_string(atok) || !rtok || !json_is_string(rtok)) {
+        json_decref(root);
+        error_out = "Token ausente na resposta do Dropbox.";
+        return false;
+    }
+
+    cfg_.app_key = app_key;
+    cfg_.app_secret.clear();
+    cfg_.access_token = json_string_value(atok);
+    cfg_.refresh_token = json_string_value(rtok);
+    cfg_.root_path = (root_path == "/") ? "" : root_path;
+    json_decref(root);
     return true;
 }
 
@@ -96,9 +218,12 @@ bool DropboxClient::refreshAccessToken(std::string& error_out) {
     }
 
     std::string response;
-    std::string post_fields = "grant_type=refresh_token&refresh_token=" + cfg_.refresh_token +
-                              "&client_id=" + cfg_.app_key +
-                              "&client_secret=" + cfg_.app_secret;
+    std::string post_fields = "grant_type=refresh_token"
+                              "&refresh_token=" + urlEncode(cfg_.refresh_token) +
+                              "&client_id=" + urlEncode(cfg_.app_key);
+    if (!cfg_.app_secret.empty()) {
+        post_fields += "&client_secret=" + urlEncode(cfg_.app_secret);
+    }
 
     curl_easy_setopt(curl, CURLOPT_URL, "https://api.dropbox.com/oauth2/token");
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -140,7 +265,7 @@ bool DropboxClient::refreshAccessToken(std::string& error_out) {
 }
 
 bool DropboxClient::authenticate(std::string& error_out) {
-    if (!cfg_.refresh_token.empty() && !cfg_.app_key.empty() && !cfg_.app_secret.empty()) {
+    if (!cfg_.refresh_token.empty() && !cfg_.app_key.empty()) {
         return refreshAccessToken(error_out);
     }
     if (!cfg_.access_token.empty()) {
@@ -245,7 +370,6 @@ bool DropboxClient::downloadFile(const std::string& dropbox_path, const std::str
         return false;
     }
 
-    // Buffer de 256 KB para gravacao mais rapida no SD FAT32
     static char io_buf[256 * 1024];
     setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
 
