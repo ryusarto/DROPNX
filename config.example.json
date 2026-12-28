@@ -1,0 +1,7 @@
+{
+  "app_key": "COLE_SUA_APP_KEY_AQUI",
+  "app_secret": "COLE_SEU_APP_SECRET_AQUI",
+  "refresh_token": "COLE_SEU_REFRESH_TOKEN_AQUI",
+  "access_token": "",
+  "root_path": "/Switch/Ports"
+}
