@@ -17,6 +17,7 @@ namespace {
 const char* CONFIG_PATH = "sdmc:/config/dropnx/config.json";
 const char* TMP_DIR = "sdmc:/switch/dropnx/tmp";
 const char* TMP_FILE = "sdmc:/switch/dropnx/tmp/download.tmp";
+constexpr uint64_t FAT32_MAX_BYTES = 4294967295ULL; // 4 GiB - 1
 
 std::string fmtSize(uint64_t bytes) {
     const char* units[] = {"B", "KB", "MB", "GB"};
@@ -197,7 +198,7 @@ void drawUI(const std::string& current_path,
             const std::string& status_msg) {
     consoleClear();
     printf("\x1b[1;36m================================================================================\x1b[0m\n");
-    printf("\x1b[1;37m  DROPNX v1.1  |  Switch <-> Dropbox Smart Port Installer\x1b[0m\n");
+    printf("\x1b[1;37m  DROPNX v1.2  |  Dropbox -> Switch Universal Smart Installer\x1b[0m\n");
     printf("\x1b[1;36m================================================================================\x1b[0m\n");
     printf(" Pasta: \x1b[1;33m%s\x1b[0m\n", current_path.empty() ? "/" : current_path.c_str());
     printf(" Protecao configs/saves: %s\n",
@@ -205,20 +206,18 @@ void drawUI(const std::string& current_path,
                            : "\x1b[1;31mDESATIVADA\x1b[0m (sobrescreve tudo)");
     printf("--------------------------------------------------------------------------------\n");
 
-    const int visible_rows = 28;
+    const int visible_rows = 26;
     int start = 0;
     if (selected >= visible_rows) {
         start = selected - visible_rows + 1;
     }
 
     if (entries.empty()) {
-        printf("\n  (Pasta vazia — jogue arquivos .zip ou .nro aqui pelo Dropbox!)\n");
+        printf("\n  (Pasta vazia — jogue .zip, .nro, .nsp, .ovl, .nxtheme ou ROMs aqui!)\n");
     } else {
         for (int i = start; i < static_cast<int>(entries.size()) && i < start + visible_rows; ++i) {
             const auto& e = entries[i];
-            std::string tag = e.is_folder ? "[DIR]" :
-                              endsWith(toLower(e.name), ".zip") ? "[ZIP]" :
-                              endsWith(toLower(e.name), ".nro") ? "[NRO]" : "[ARQ]";
+            std::string tag = fileKindTag(e.name, e.is_folder);
             std::string sz = e.is_folder ? "" : fmtSize(e.size);
             std::string display_name = e.name.size() > 54 ? e.name.substr(0, 51) + "..." : e.name;
 
@@ -226,14 +225,21 @@ void drawUI(const std::string& current_path,
                 printf("\x1b[7m > %-5s %-54s %12s \x1b[0m\n", tag.c_str(), display_name.c_str(), sz.c_str());
             } else {
                 const char* color = e.is_folder ? "\x1b[1;34m" :
-                                    (tag == "[ZIP]" || tag == "[NRO]") ? "\x1b[1;32m" : "\x1b[0;37m";
+                                    (tag == "[NSP]" || tag == "[ROM]") ? "\x1b[1;33m" :
+                                    (tag != "[ARQ]") ? "\x1b[1;32m" : "\x1b[0;37m";
                 printf("   %s%-5s\x1b[0m %-54s %12s\n", color, tag.c_str(), display_name.c_str(), sz.c_str());
             }
         }
     }
 
-    printf("\x1b[38;1H--------------------------------------------------------------------------------\n");
-    printf(" [A] Abrir/Instalar [B] Voltar [X] Atualizar [Y] Protecao [-] Trocar Conta [+] Sair\n");
+    std::string dest_preview = "-";
+    if (!entries.empty() && !entries[selected].is_folder) {
+        dest_preview = previewInstallTarget(entries[selected].name, entries[selected].size);
+    }
+
+    printf("\x1b[37;1H--------------------------------------------------------------------------------\n");
+    printf(" Destino auto: \x1b[1;36m%s\x1b[0m\n", dest_preview.c_str());
+    printf(" [A] Abrir/Baixar [B] Voltar [X] Atualizar [Y] Protecao [-] Trocar Conta [+] Sair\n");
     printf(" Status: \x1b[1;37m%s\x1b[0m", status_msg.c_str());
     consoleUpdate(nullptr);
 }
@@ -336,12 +342,8 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            std::string low_name = toLower(target.name);
-            bool is_zip = endsWith(low_name, ".zip");
-            bool is_nro = endsWith(low_name, ".nro");
-
-            if (!is_zip && !is_nro) {
-                status = "Formato nao instalavel automaticamente (use .zip ou .nro).";
+            if (target.size > FAT32_MAX_BYTES) {
+                status = "Arquivo > 4 GB (limite do SD FAT32). Divida ou compacte em partes menores.";
                 drawUI(current_path, entries, selected, protect_configs, status);
                 continue;
             }
@@ -349,6 +351,7 @@ int main(int argc, char* argv[]) {
             consoleClear();
             printf("\x1b[1;36m=== BAIXANDO DO DROPBOX ===\x1b[0m\n\n");
             printf(" Arquivo: %s (%s)\n", target.name.c_str(), fmtSize(target.size).c_str());
+            printf(" Destino: %s\n", previewInstallTarget(target.name, target.size).c_str());
             printf(" Conectando...\n");
             consoleUpdate(nullptr);
 
@@ -371,43 +374,29 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            printf("\n\n\x1b[1;32mDownload concluido!\x1b[0m Iniciando Smart Installer...\n");
+            printf("\n\n\x1b[1;32mDownload concluido!\x1b[0m Instalando no destino certo...\n");
             consoleUpdate(nullptr);
 
-            if (is_zip) {
-                InstallReport rep;
-                std::string ierr;
-                bool iok = installZipSmart(
-                    TMP_FILE,
-                    target.name,
-                    protect_configs,
-                    [&](int cur, int tot, const std::string& fname) {
-                        std::string short_f = fname.size() > 44 ? "..." + fname.substr(fname.size() - 41) : fname;
-                        printf("\r Extraindo %d/%d: %-44s", cur, tot, short_f.c_str());
-                        consoleUpdate(nullptr);
-                    },
-                    rep,
-                    ierr);
+            InstallReport rep;
+            std::string ierr;
+            bool iok = installFileSmart(
+                TMP_FILE,
+                target.name,
+                target.size,
+                protect_configs,
+                [&](int cur, int tot, const std::string& fname) {
+                    std::string short_f = fname.size() > 44 ? "..." + fname.substr(fname.size() - 41) : fname;
+                    printf("\r Extraindo %d/%d: %-44s", cur, tot, short_f.c_str());
+                    consoleUpdate(nullptr);
+                },
+                rep,
+                ierr);
 
+            if (iok) {
+                status = "OK -> " + rep.target_path + (rep.note.empty() ? "" : " (" + rep.note + ")");
+            } else {
                 remove(TMP_FILE);
-
-                if (iok) {
-                    status = "Instalado em " + rep.target_base + " (" +
-                             std::to_string(rep.files_extracted) + " arq, " +
-                             std::to_string(rep.files_skipped) + " protegidos)";
-                } else {
-                    status = "Erro na extracao: " + ierr;
-                }
-            } else if (is_nro) {
-                std::string out_path;
-                std::string ierr;
-                bool iok = installNroSmart(TMP_FILE, target.name, out_path, ierr);
-                remove(TMP_FILE);
-                if (iok) {
-                    status = "NRO instalado/atualizado em: " + out_path;
-                } else {
-                    status = "Erro ao instalar NRO: " + ierr;
-                }
+                status = "Erro na instalacao: " + ierr;
             }
 
             drawUI(current_path, entries, selected, protect_configs, status);
