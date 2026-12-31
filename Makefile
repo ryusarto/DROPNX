@@ -12,13 +12,14 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	DropNX
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source source/forwarder
 DATA		:=	data
-INCLUDES	:=	include
+INCLUDES	:=	include source third_party
+ROMFS		:=	romfs
 
 APP_TITLE	:=	DropNX
 APP_AUTHOR	:=	Ryusarto
-APP_VERSION	:=	1.4.0
+APP_VERSION	:=	2.0.0
 
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -27,12 +28,12 @@ CFLAGS	:=	-Wall -O2 -ffunction-sections -ffile-prefix-map=$(TOPDIR)=. -fmacro-pr
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__
 
-CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
+CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lbz2 -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljansson -lz -lnx -lm
+LIBS	:= -L$(TOPDIR)/third_party/unrar -lunrar -lminizip -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lbz2 -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -ljansson -lz -lnx -lm
 
 LIBDIRS	:= $(PORTLIBS) $(LIBNX)
 
@@ -103,7 +104,10 @@ endif
 
 .PHONY: $(BUILD) clean all
 
-all: $(BUILD)
+all: unrar_lib $(BUILD)
+
+unrar_lib:
+	@$(MAKE) --no-print-directory -C $(CURDIR)/third_party/unrar -f Makefile.switch libunrar.a
 
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@

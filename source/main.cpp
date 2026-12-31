@@ -11,18 +11,26 @@
 
 #include "dropbox.hpp"
 #include "gfx.h"
+#include "home_installer.hpp"
 #include "installer.hpp"
 #include "qrcodegen.h"
+#include "rar_extract.hpp"
 #include "save_backup.hpp"
+#include "self_update.hpp"
 #include "video_player.hpp"
+#include "zip_extract.h"
 
 namespace {
 
 const char* CONFIG_PATH = "sdmc:/config/dropnx/config.json";
 const char* TMP_DIR = "sdmc:/switch/dropnx/tmp";
 const char* TMP_FILE = "sdmc:/switch/dropnx/tmp/download.tmp";
+const char* APP_CUR_VER = "2.0.0";
+const char* GITHUB_REPO = "ryusarto/DROPNX";
 constexpr uint64_t FAT32_MAX_BYTES = 4294967295ULL; // 4 GiB - 1
 constexpr int VISIBLE_ROWS = 9;
+SelfUpdateInfo g_self_update;
+std::string g_self_nro_path = "sdmc:/switch/dropnx/DropNX.nro";
 
 // Authentic Dropbox Desktop/Web Light Palette
 inline uint32_t DB_SIDEBAR()   { return gfx_rgb(247, 245, 242); } // #F7F5F2 Dropbox warm stone sidebar
@@ -243,7 +251,7 @@ void drawUI(const std::string& current_path,
     std::string bottom_top = "Destino auto: " + dest_preview + "   •   " + status_msg;
     gfx_text_clipped(main_x + 28, 648, main_w - 56, 15.0f, DB_BLUE(), bottom_top.c_str());
     gfx_text(main_x + 28, 678, 15.0f, DB_MUTED(),
-             "[A] Abrir/Baixar  [B] Voltar  [X] Atualizar  [Y] Proteção  [ZR] Backup Saves  [-] Conta  [+] Sair");
+             "[A] Abrir/Instalar  [B] Voltar  [X] Atualizar  [Y] Proteção  [ZR] Saves  [ZL] Update  [-] Conta  [+] Sair");
 
     gfx_end_frame();
 }
@@ -388,9 +396,9 @@ bool runGuidedSetup(DropboxClient& client, PadState& pad) {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    if (argc > 0 && argv[0] && argv[0][0] != '\0') g_self_nro_path = argv[0];
 
+    romfsInit();
     gfx_init();
     static const SocketInitConfig sock_cfg = {
         .tcp_tx_buf_size     = 0x80000,   // 512 KB
@@ -406,6 +414,7 @@ int main(int argc, char* argv[]) {
     socketInitialize(&sock_cfg);
     appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
     appletSetMediaPlaybackState(true);
+    appletSetAutoSleepDisabled(true);
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -419,7 +428,8 @@ int main(int argc, char* argv[]) {
     std::string err;
     bool ready = false;
 
-    drawDropboxModal("Iniciando DropNX...", "Conectando à sua conta Dropbox...", "", -1.0, DB_BLUE(), "");
+    drawDropboxModal("Iniciando DropNX v2.0...", "Verificando atualizações e conectando ao Dropbox...", "", -1.0, DB_BLUE(), "");
+    checkGithubSelfUpdate(GITHUB_REPO, APP_CUR_VER, g_self_update);
 
     if (client.loadConfig(CONFIG_PATH, err) && client.authenticate(err)) {
         ready = true;
@@ -477,6 +487,22 @@ int main(int argc, char* argv[]) {
             reload();
         } else if (kDown & HidNpadButton_Y) {
             protect_configs = !protect_configs;
+            drawUI(current_path, entries, selected, protect_configs, status);
+        } else if (kDown & HidNpadButton_ZL) {
+            drawDropboxModal("Auto-Update DropNX", "Verificando GitHub Releases...", "", -1.0, DB_BLUE(), "");
+            checkGithubSelfUpdate(GITHUB_REPO, APP_CUR_VER, g_self_update);
+            if (g_self_update.available) {
+                std::string uerr;
+                bool uok = applyGithubSelfUpdate(
+                    g_self_update, g_self_nro_path,
+                    [](uint64_t dl, uint64_t tot) {
+                        double pct = (tot > 0) ? (static_cast<double>(dl) * 100.0 / tot) : 0.0;
+                        drawDropboxModal("Atualizando DropNX...", "Baixando " + g_self_update.latest_version, g_self_nro_path, pct, DB_GREEN(), "");
+                    }, uerr);
+                status = uok ? ("Atualizado para " + g_self_update.latest_version + "! Feche (+) e reabra.") : ("Update erro: " + uerr);
+            } else {
+                status = std::string("DropNX já está na última versão (v") + APP_CUR_VER + ").";
+            }
             drawUI(current_path, entries, selected, protect_configs, status);
         } else if (kDown & HidNpadButton_ZR) {
             std::string root_base = client.config().root_path;
@@ -574,31 +600,99 @@ int main(int argc, char* argv[]) {
                 continue;
             }
 
-            u64 ext_tick = 0;
-            InstallReport rep;
-            std::string ierr;
-            bool iok = installFileSmart(
-                TMP_FILE,
-                target.name,
-                target.size,
-                protect_configs,
-                [&](int cur, int tot, const std::string& fname) {
-                    u64 now = armGetSystemTick();
-                    if (armTicksToNs(now - ext_tick) < 120000000ULL && cur < tot) return;
-                    ext_tick = now;
-                    double pct = (tot > 0) ? (static_cast<double>(cur) * 100.0 / static_cast<double>(tot)) : 0.0;
-                    drawDropboxModal("Instalando no cartão SD...",
-                                     "Arquivo " + std::to_string(cur) + " / " + std::to_string(tot),
-                                     fname, pct, DB_GREEN(), "");
-                },
-                rep,
-                ierr);
+            bool is_zip = has_extension_ci(target.name.c_str(), ".zip");
+            bool is_rar = has_extension_ci(target.name.c_str(), ".rar");
+            bool is_nsp = has_extension_ci(target.name.c_str(), ".nsp");
 
-            if (iok) {
-                status = "OK -> " + rep.target_path + (rep.note.empty() ? "" : " (" + rep.note + ")");
-            } else {
+            if (is_zip || is_rar) {
+                struct ExtCtx { PadState* pad; u64 last_tick; };
+                ExtCtx ectx{ &pad, 0 };
+                ZipExtractResult xres = {};
+                char xerr[256] = {0};
+                auto prog_cb = [](uint32_t cur, uint32_t tot, const char* fn, void* ud) -> bool {
+                    auto* c = static_cast<ExtCtx*>(ud);
+                    padUpdate(c->pad);
+                    if ((padGetButtonsDown(c->pad) | padGetButtons(c->pad)) & HidNpadButton_B) return false;
+                    u64 now = armGetSystemTick();
+                    if (armTicksToNs(now - c->last_tick) < 140000000ULL && cur < tot) return true;
+                    c->last_tick = now;
+                    double pct = (tot > 0) ? (static_cast<double>(cur) * 100.0 / tot) : 0.0;
+                    drawDropboxModal("Extraindo para o cartão SD...",
+                                     "Arquivo " + std::to_string(cur) + " / " + std::to_string(tot),
+                                     fn ? fn : "", pct, DB_GREEN(), "[B] Cancelar");
+                    return true;
+                };
+                bool eok = is_rar
+                    ? extract_switch_rar(TMP_FILE, target.name.c_str(), EXTRACT_MODE_AUTO, protect_configs, prog_cb, nullptr, &ectx, &xres, xerr, sizeof(xerr))
+                    : extract_switch_zip(TMP_FILE, target.name.c_str(), EXTRACT_MODE_AUTO, protect_configs, prog_cb, nullptr, &ectx, &xres, xerr, sizeof(xerr));
                 remove(TMP_FILE);
-                status = "Erro na instalação: " + ierr;
+                if (!eok) {
+                    status = std::string("Erro extração: ") + xerr;
+                } else if (xres.extracted_nsp[0] != '\0') {
+                    uint64_t tid = 0;
+                    std::string nerr;
+                    bool nok = installNspToHome(xres.extracted_nsp, [&](int st, int tt, const std::string& lb) {
+                        double pct = (tt > 0) ? (static_cast<double>(st) * 100.0 / tt) : 0.0;
+                        drawDropboxModal("Instalando NSP na Home...", lb, "", pct, DB_BLUE(), "");
+                    }, tid, nerr);
+                    if (nok) {
+                        remove(xres.extracted_nsp);
+                        status = "Pronto na Home! (" + std::string(xres.target_dir) + ")";
+                    } else {
+                        status = "Extraído, mas erro NSP: " + nerr;
+                    }
+                } else if (xres.extracted_nro[0] != '\0') {
+                    uint64_t tid = 0;
+                    std::string fname, ferr;
+                    bool fok = installNroForwarderToHome(xres.extracted_nro, [&](int st, int tt, const std::string& lb) {
+                        double pct = (tt > 0) ? (static_cast<double>(st) * 100.0 / tt) : 0.0;
+                        drawDropboxModal("Criando ícone na Home...", lb, "", pct, DB_BLUE(), "");
+                    }, fname, tid, ferr);
+                    status = fok ? ("Pronto na Home: " + fname) : ("Extraído em " + std::string(xres.target_dir));
+                } else {
+                    status = "Extraído em " + std::string(xres.target_dir) + " (" + std::to_string(xres.files_extracted) + " arqs)";
+                }
+            } else if (is_nsp) {
+                uint64_t tid = 0;
+                std::string nerr;
+                bool nok = installNspToHome(TMP_FILE, [&](int st, int tt, const std::string& lb) {
+                    double pct = (tt > 0) ? (static_cast<double>(st) * 100.0 / tt) : 0.0;
+                    drawDropboxModal("Instalando NSP na Home...", lb, "", pct, DB_BLUE(), "");
+                }, tid, nerr);
+                remove(TMP_FILE);
+                status = nok ? ("Instalado na Home: " + target.name) : ("Erro NSP: " + nerr);
+            } else {
+                u64 ext_tick = 0;
+                InstallReport rep;
+                std::string ierr;
+                bool iok = installFileSmart(
+                    TMP_FILE, target.name, target.size, protect_configs,
+                    [&](int cur, int tot, const std::string& fname) {
+                        u64 now = armGetSystemTick();
+                        if (armTicksToNs(now - ext_tick) < 120000000ULL && cur < tot) return;
+                        ext_tick = now;
+                        double pct = (tot > 0) ? (static_cast<double>(cur) * 100.0 / static_cast<double>(tot)) : 0.0;
+                        drawDropboxModal("Instalando no cartão SD...",
+                                         "Arquivo " + std::to_string(cur) + " / " + std::to_string(tot),
+                                         fname, pct, DB_GREEN(), "");
+                    }, rep, ierr);
+
+                if (iok) {
+                    if (has_extension_ci(rep.target_path.c_str(), ".nro")) {
+                        uint64_t tid = 0;
+                        std::string fname, ferr;
+                        bool fok = installNroForwarderToHome(rep.target_path, [&](int st, int tt, const std::string& lb) {
+                            double pct = (tt > 0) ? (static_cast<double>(st) * 100.0 / tt) : 0.0;
+                            drawDropboxModal("Criando ícone na Home...", lb, "", pct, DB_BLUE(), "");
+                        }, fname, tid, ferr);
+                        status = fok ? ("Pronto na Home: " + fname) : ("OK -> " + rep.target_path);
+                    } else {
+                        status = "OK -> " + rep.target_path + (rep.note.empty() ? "" : " (" + rep.note + ")");
+                    }
+                } else {
+                    remove(TMP_FILE);
+                    status = "Erro na instalação: " + ierr;
+                }
             }
             drawUI(current_path, entries, selected, protect_configs, status);
         }
@@ -606,7 +700,11 @@ int main(int argc, char* argv[]) {
     }
 
     curl_global_cleanup();
+    appletSetAutoSleepDisabled(false);
+    appletSetMediaPlaybackState(false);
+    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     socketExit();
     gfx_exit();
+    romfsExit();
     return 0;
 }
